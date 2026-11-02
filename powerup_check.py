@@ -545,9 +545,11 @@ def main():
             verdict += (" The trace still fails with every register starting the same in both "
                         "copies, so it comes from undriven signals.")
         else:
-            names = ", ".join(f"`{'.'.join(part.lstrip(chr(92)) for part in r)}`" for r in need)
-            verdict += (f" Replaying the failing trace, a difference in the power-up value of {names} "
-                        f"alone is enough to make the outputs differ{note}; see blame/ for the replays.")
+            names = [f"`{'.'.join(part.lstrip(chr(92)) for part in r)}`" for r in need]
+            what = (f"value of {names[0]} alone" if len(names) == 1 else
+                    f"values of {', '.join(names[:-1])} and {names[-1]} together")
+            verdict += (f" Replaying the failing trace, a difference in the power-up {what} "
+                        f"is enough to make the outputs differ{note}; see blame/ for the replays.")
     report[2:2] = [verdict, ""]
     report += ["", "## Checks", "", "| check | result | expected | failed | trace |", "|---|---|---|---|---|"]
     report += [f"| {n} | {s} | {e} | {f} | {t.relative_to(args.work) if t else ''} |"
