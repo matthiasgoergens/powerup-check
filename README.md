@@ -9,9 +9,10 @@ On an ASIC, flip-flops start with arbitrary values: `initial` blocks and `reg x 
 Two copies of the design start from independent, arbitrary register contents and get the same inputs. Reset is held for `--reset-clocks` clocks; after that it is an input like any other (shared, and free to be asserted again). From then on, the copies' outputs must agree; for a Tiny Tapeout top, `uio_out` is compared only where `uio_oe` enables it. The checks are run by SymbiYosys (sby), on a model in which each clock is two steps (rising and falling edge), so depths below are counted in half clocks.
 
 1. **prep**: yosys flattens the design, maps memories to flip-flops, removes initial values (and lists them), turns black-box instances into ports and every register into an output.
-2. **xsim**: iverilog runs the reset with every register at X; the registers still X afterwards are the first guess at "not cleared by reset".
-3. **refine**: a bounded check (reset plus `--clocks` clocks) that every other register agrees between the copies after reset. A register that does not is added to the set of uncleared registers, and the check is repeated until it passes.
-4. **checks**:
+2. **reset**: the two copies are followed through the reset on an and-inverter graph, with nothing known about the state they start from. If every state bit of both ends up as the same constant or the same function of the inputs, the copies stay equal for ever, because from then on they compute the same functions of the same state and inputs. That settles the question for all time without a solver, and the steps below are skipped (`--all-checks` runs them anyway). It is enough for a design in which reset reaches every register. Any register it cannot settle leaves the decision to the steps below.
+3. **xsim**: iverilog runs the reset with every register at X; the registers still X afterwards are the first guess at "not cleared by reset".
+4. **refine**: a bounded check (reset plus `--clocks` clocks) that every other register agrees between the copies after reset. A register that does not is added to the set of uncleared registers, and the check is repeated until it passes.
+5. **checks**:
    - `pins`: the outputs agree for `--clocks` clocks after reset, with the uncleared registers free. A failure comes with a trace (VCD).
    - `held`: the same, with the uncleared registers assumed equal when reset ends.
    - `noreset`: the control: reset is never forced, only free like the other inputs. This must fail; if it passes, the outputs do not depend on any register and the other checks say nothing.
@@ -21,7 +22,7 @@ The report (`report.md` in the work directory) starts with a one-line verdict:
 
 - **Not deterministic**: uncleared registers (or undriven signals) reach the outputs within the checked clocks. The tool then replays the failing trace in simulation with some registers starting equal in both copies, and names a set of registers whose power-up difference alone is enough to make the outputs differ: usually one register or memory word, which tells you where to look. Other sets may be enough too; this is the first one the search finds.
 - **Deterministic for N clocks**: the bounded check passed. The line goes on to say what happened to the unbounded proof: not run, did not succeed, or proved on the condition that the uncleared registers agree when reset ends.
-- **Deterministic**: no register is left uncleared and the induction proof passed, so it holds for all time after reset.
+- **Deterministic**: the reset step settled every state bit, or no register is left uncleared and the induction proof passed; either way it holds for all time after reset.
 - **Inconclusive**: `pins` or `noreset` timed out or failed to run, or `noreset` passed. When `pins` times out, the verdict says for how many clocks after reset the outputs were checked to agree before it stopped.
 
 It also lists the registers reset does not clear, initial values that were dropped, undriven signals, latches, and black boxes.

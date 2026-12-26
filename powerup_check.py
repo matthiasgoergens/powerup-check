@@ -317,6 +317,85 @@ pu_harness.sv
     return status, failed, trace
 
 
+def settled(args, d):
+    """Registers whose value after the reset is not shown to be the same in every power-up.
+
+    Two copies of the design start from independent, arbitrary state and get the same inputs. The
+    reset is followed for --reset-clocks clocks on an and-inverter graph, and a state bit counts as
+    settled when both copies' next value folds to the same node (so it is a constant, or a function
+    of the inputs alone). That is a proof, though not every settled bit has to be found. If all of
+    them are, the outputs agree for all time after reset, since from then on both copies compute the
+    same functions of the same state and inputs. Returns (registers, state bits), or None if yosys
+    failed; an empty list is the proof."""
+    (args.work / "aig.ys").write_text("""read_verilog -formal pu_dut.v
+hierarchy -top pu_dut
+proc
+opt_clean
+setundef -undriven -expose
+clk2fflogic
+opt -fast
+setundef -zero
+techmap
+opt -fast
+setattr -unset init w:*
+dffunmap
+aigmap
+opt_clean
+write_aiger -ascii -vmap pu_dut.map pu_dut.aag
+""")
+    if run(args, "yosys -q -l aig.log aig.ys", "aig.out") != 0:
+        return None
+    text = (args.work / "pu_dut.aag").read_text().splitlines()
+    _, n_in, n_latch, n_out, n_and = map(int, text[0].split()[1:6])
+    rows = [tuple(map(int, l.split())) for l in text[1:1 + n_in + n_latch + n_out + n_and]]
+    inputs, latches = [r[0] for r in rows[:n_in]], rows[n_in:n_in + n_latch]
+    ands = rows[n_in + n_latch + n_out:]
+    in_name, latch_name = {}, {}
+    for l in (args.work / "pu_dut.map").read_text().splitlines():
+        kind, index, _, name = l.split(maxsplit=3)
+        if kind in ("input", "latch"):
+            (in_name if kind == "input" else latch_name)[int(index)] = name.lstrip("\\")
+    shared = set(d["orig"]) | set(d["bb"])
+    level = 0 if args.active_low else 1
+    state = [None] * n_latch  # None: may differ between the copies; -1: the same in both; 0, 1
+    for half in range(2 * args.reset_clocks):
+        nodes, table = 1, {}
+
+        def fresh():
+            nonlocal nodes
+            nodes += 1
+            return 2 * nodes
+
+        def both(a, b):
+            a, b = min(a, b), max(a, b)
+            if a == 0 or a == b ^ 1:
+                return 0
+            if a == 1 or a == b:
+                return b
+            if (a, b) not in table:
+                table[a, b] = fresh()
+            return table[a, b]
+
+        copies = {0: 0}, {0: 0}
+        for i, lit in enumerate(inputs):
+            name = in_name.get(i, "")
+            x = half % 2 if name == args.clock else level if name == args.reset else fresh()
+            copies[0][lit >> 1] = x
+            copies[1][lit >> 1] = x if name in shared else fresh()  # undriven signals float
+        for (q, *_), value in zip(latches, state):
+            x = fresh() if value in (None, -1) else value
+            copies[0][q >> 1], copies[1][q >> 1] = x, fresh() if value is None else x
+        for out, a, b in ands:
+            for c in copies:
+                c[out >> 1] = both(c[a >> 1] ^ a & 1, c[b >> 1] ^ b & 1)
+        after = [[c[n >> 1] ^ n & 1 for c in copies] for _, n, *_ in latches]
+        state = [None if x != y else x if x < 2 else -1 for x, y in after]
+    floating = sorted({n for i in range(n_in) if (n := in_name.get(i, "?")) not in shared})
+    loose = {re.sub(r"#sampled\$\d+$", "", latch_name.get(i, "?").split("$\\")[-1])
+             for i, x in enumerate(state) if x is None}
+    return sorted(loose) + [f"(undriven) {n}" for n in floating], n_latch
+
+
 def blame(args, trace_dir, max_runs=300):
     """The power-up state a failing pins trace needs: replay its witness with copy_b starting like
     copy_a for every register outside a candidate set, and shrink the set while the outputs still
@@ -426,6 +505,8 @@ def main():
     ap.add_argument("--cpus", type=int, default=4)
     ap.add_argument("--timeout", type=int, default=3600, help="seconds per formal run (3600)")
     ap.add_argument("--no-prove", action="store_true", help="skip the k-induction")
+    ap.add_argument("--all-checks", action="store_true",
+                    help="run the solver checks even if the reset alone settles every register")
     args = ap.parse_args()
     args.work = args.work.resolve()
     if args.runner == "podman" and not OCS:
@@ -466,6 +547,17 @@ def main():
     if d["init"]:
         report += ["", "**Initial values** (an ASIC ignores these; they were dropped):"] + \
                   [f"- `{x}`" for x in d["init"]]
+
+    s = settled(args, d)
+    if s and not s[0]:
+        report[2:2] = [f"**Deterministic**: proved for all time after reset. After {args.reset_clocks} clocks "
+                       f"of reset all {s[1]} state bits are functions of the inputs alone, whatever they held "
+                       "at power-up.", ""]
+        if not args.all_checks:
+            report += ["", "The other checks were not needed (--all-checks runs them)."]
+            (args.work / "report.md").write_text("\n".join(report) + "\n")
+            print("\n".join(report))
+            return
 
     held = xsim(args, d)
     from_xsim = list(held)
